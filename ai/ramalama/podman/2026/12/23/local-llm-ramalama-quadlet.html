@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A Local LangChain Model with RamaLama and Podman Quadlets - Yarboa's blog</title>
+  <meta name="description" content="This site is an opensource project, I am sharing here the experience in opensource projects">
+  <link rel="stylesheet" href="/assets/main.css">
+  <link rel="stylesheet" href="/assets/custom.css">
+</head>
+<body>
+  <header class="site-header" role="banner">
+    <div class="wrapper">
+      <a class="site-title" rel="author" href="/">Yarboa's blog</a>
+      <nav class="site-nav">
+        <div class="trigger">
+          <a class="page-link" href="/about/">About</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-content" aria-label="Content">
+    <div class="wrapper">
+      <article class="post h-entry" itemscope itemtype="http://schema.org/BlogPosting">
+  <header class="post-header">
+    <h1 class="post-title p-name" itemprop="name headline">A Local LangChain Model with RamaLama and Podman Quadlets</h1>
+    <p class="post-meta">
+      <time class="dt-published" datetime="2026-12-23" itemprop="datePublished">
+        December 23, 2026
+      </time>
+    </p>
+  </header>
+
+  <div class="post-content e-content" itemprop="articleBody">
+    <h2>Learning LangChain with a Local Model</h2>
+<p>While learning LangChain, I didn't want to pay for API usage to experiment with
+an LLM. I don't have a Mac M2 or newer, so I tried running a model on the
+integrated GPU in my ThinkPad. I used <strong>RamaLama</strong> to serve Gemma 3 locally, then
+connected LangChain through its familiar <code>ChatOpenAI</code> integration.</p>
+<p>Running a model locally keeps prompts on my own machine, avoids sending every
+experiment to a hosted API, and lets me explore without per-request costs. With
+RamaLama, I can use the same OpenAI-compatible API style that many LangChain
+examples already use, while taking advantage of local hardware acceleration.</p>
+<h2>Serve Gemma 3 with RamaLama</h2>
+<p>The model reference uses RamaLama's <code>hf://</code> transport to fetch a GGUF file from
+Hugging Face. This Gemma repository is public and ungated, so it does not need
+login. For a gated model, first request access on Hugging Face, then authenticate
+RamaLama with a read token. With the Hugging Face CLI (<code>hf</code>) installed, select
+Hugging Face as the transport and pass the token; do not add <code>hf://</code> as a
+positional argument:</p>
+<pre><code class="language-bash">export RAMALAMA_TRANSPORT=huggingface
+ramalama login --token &quot;$HF_TOKEN&quot;
+</code></pre>
+<p>GGUF is a model file format used by <code>llama.cpp</code> runtimes. The <code>Q4_K_M</code> suffix
+identifies a quantized version of Gemma: it uses lower-precision weights to
+reduce storage and memory needs, with some trade-off in model quality. RamaLama
+downloads the file on first use and reuses the local copy for later runs.</p>
+<p>On my Fedora system with Intel Arc graphics, I used the Vulkan backend and a
+quantized GGUF model:</p>
+<pre><code class="language-bash">ramalama serve \
+  --backend vulkan \
+  --ctx-size 2048 \
+  --host 127.0.0.1 \
+  --port 8080 \
+  hf://ggml-org/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
+</code></pre>
+<p>RamaLama exposes an OpenAI-compatible endpoint at
+<code>http://127.0.0.1:8080/v1</code>. In Python, LangChain can connect with
+<code>ChatOpenAI</code>—no custom model adapter is needed:</p>
+<p>First, ask the running server which model ID it advertises:</p>
+<pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models | jq .
+</code></pre>
+<p>Use the <code>id</code> value from that response for <code>model</code>:</p>
+<pre><code class="language-python">from langchain_openai import ChatOpenAI
+
+model = ChatOpenAI(
+    model=&quot;&lt;id returned by /v1/models&gt;&quot;,
+    base_url=&quot;http://127.0.0.1:8080/v1&quot;,
+    api_key=&quot;local&quot;,
+)
+
+response = model.invoke(&quot;Explain LangChain in one sentence.&quot;)
+print(response.content)
+</code></pre>
+<p>The API key value is required by the client but is not used to authenticate to
+this local server.</p>
+<h3>A note about context size</h3>
+<p><code>--ctx-size 2048</code> sets the model's context window to 2,048 tokens—the input and
+conversation history it can consider while generating a response. A smaller
+context can reduce memory use, which is useful on a local machine, but leaves
+less room for long prompts or chat history.</p>
+<h2>Keep it running with a Quadlet</h2>
+<p>Starting a model manually is convenient for a quick test. For a service I want
+to manage with systemd, RamaLama can generate a Podman Quadlet. The
+<code>--generate=quadlet:~/.config/containers/systemd/</code> option tells RamaLama to
+write the Quadlet definition into the directory where the rootless user's
+systemd manager looks for container units. It prepares the unit without
+starting the model, so you can review or adjust it before enabling the service.</p>
+<pre><code class="language-bash">mkdir -p \
+  ~/.config/containers/systemd \
+  ~/.local/state/ramalama
+
+ramalama serve \
+  --name gemma-3-4b \
+  --backend vulkan \
+  --ctx-size 2048 \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --generate=quadlet:~/.config/containers/systemd/ \
+  hf://ggml-org/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf
+</code></pre>
+<p>This creates a <code>gemma-3-4b.container</code> Quadlet file (and any required companion
+files). Quadlets are declarative Podman unit files: systemd reads them and
+generates a corresponding <code>.service</code> unit. That means the model can be managed
+with familiar <code>systemctl --user</code> commands and configured to restart if it exits.</p>
+<p>The generator supplies the container settings for your model and machine. You
+can add a health check and restart policy to the generated
+<code>~/.config/containers/systemd/gemma-3-4b.container</code> file. Keep its generated
+image, volume, device, port, and command settings; add or adjust the relevant
+lines in the <code>[Container]</code> and <code>[Service]</code> sections:</p>
+<pre><code class="language-ini">[Container]
+# Keep the generated Image, Volume, Device, PublishPort, and Exec lines.
+HealthCmd=curl -sf http://127.0.0.1:8080/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+LogDriver=k8s-file
+LogOpt=path=%h/.local/state/ramalama/gemma-3-4b.log
+LogOpt=max-size=50mb
+
+[Service]
+Restart=always
+RestartSec=5
+</code></pre>
+<p>Podman runs <code>HealthCmd</code> inside the container, so the check uses the model's
+container-side port (<code>8080</code>), not a different host-side mapped port. It probes
+the <code>/health</code> endpoint every 30 seconds and allows time for the model to load.
+After repeated failed probes, <code>HealthOnFailure=kill</code> stops the unhealthy
+container; systemd's <code>Restart=always</code> then brings the service back, waiting five
+seconds first. If you only want systemd to restart after a failure rather than
+after any stop, use <code>Restart=on-failure</code>.</p>
+<p>Reload the user systemd configuration and start the generated service:</p>
+<pre><code class="language-bash">systemctl --user daemon-reload
+systemctl --user start gemma-3-4b.service
+</code></pre>
+<p>Check that the systemd service is active, then query RamaLama's health endpoint
+from the host:</p>
+<pre><code class="language-bash">systemctl --user is-active gemma-3-4b.service
+curl -fsS http://127.0.0.1:8080/health | jq .
+curl -fsS http://127.0.0.1:8080/v1/models | jq .
+</code></pre>
+<p>The first command should print <code>active</code>; the <code>curl</code> command succeeds when the
+commands print the health status and the model IDs advertised by the server as
+formatted JSON. Install <code>jq</code> if it is not already available. To inspect service state and recent logs, use
+<code>systemctl --user status gemma-3-4b.service</code> and
+<code>journalctl --user -u gemma-3-4b.service</code>.</p>
+<p>For the model server's container output, use <code>podman logs -f gemma-3-4b</code>.
+Systemd's journal is useful for service lifecycle messages, while Podman's
+<code>k8s-file</code> log driver writes the container output to the file configured by
+<code>LogOpt</code>. In this example, <code>%h</code> expands to the user's home directory, and
+<code>max-size=50mb</code> limits the log file size:</p>
+<pre><code class="language-bash">tail -f ~/.local/state/ramalama/gemma-3-4b.log
+</code></pre>
+<h2>Further Reading</h2>
+<ul>
+<li><a href="https://github.com/containers/ramalama/blob/main/docs/ramalama-serve.1.md">RamaLama <code>serve</code> documentation</a></li>
+<li><a href="https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html">Podman Quadlet documentation</a></li>
+<li><a href="https://docs.langchain.com/oss/python/integrations/chat/openai/">LangChain <code>ChatOpenAI</code> integration</a></li>
+</ul>
+<p>This gave me a practical way to learn LangChain against a real model locally,
+then keep that model available as a systemd-managed service.</p>
+<hr>
+<p><a href="http://hits.dwyl.com/yarboa/yarboagithubio/local-llm-ramalama-quadlet"><img src="https://hits.dwyl.com/yarboa/yarboagithubio/local-llm-ramalama-quadlet.svg?style=flat&amp;show=unique" alt="HitCount"></a></p>
+
+  </div>
+</article>
+
+    </div>
+  </main>
+
+  <footer class="site-footer h-card">
+    <div class="wrapper">
+      <h2 class="footer-heading">Yarboa's blog</h2>
+      <div class="footer-col-wrapper">
+        <div class="footer-col footer-col-1">
+          <ul class="contact-list">
+            <li class="p-name">Yarboa's blog</li>
+            <li><a class="u-email" href="mailto:yarboa@gmail.com">yarboa@gmail.com</a></li>
+          </ul>
+        </div>
+        <div class="footer-col footer-col-2">
+          <ul class="social-media-list">
+            <li><a href="https://github.com/yarboa"><span class="username">github.com/yarboa</span></a></li>
+            <li><a href="https://www.twitter.com/yarboa"><span class="username">twitter.com/yarboa</span></a></li>
+          </ul>
+        </div>
+        <div class="footer-col footer-col-3">
+          <p>This site is an opensource project, I am sharing here the experience in opensource projects</p>
+        </div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
